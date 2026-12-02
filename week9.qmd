@@ -216,7 +216,7 @@ start 0.102: gradient descent ends at x = -0.753, BFGS ends at x = -0.753
 start 0.103: gradient descent ends at x =  0.650, BFGS ends at x =  0.650
 ```
 
-![](images/week9/rolling_balls.gif)
+![](images/week9/gradient_descent_balls.gif)
 
 At step 0 the two balls sit on top of each other, because $0.001$ is too small to see. Near $x^\ast$ the slope is almost 0, so both balls hardly move at first. But at every step the distance from $x^\ast$ grows by about the factor $1 + \eta \, |f''(x^\ast)| \approx 1.19$, and the tiny difference ends in two different valleys. A start near a hilltop is the worst place to start: the answer depends on digits that you might not even know.
 
@@ -288,7 +288,7 @@ The problem is convex in both cases. The only difference is the scale of the col
 **Question 2.** (a) Standardizing the regressors changed the coefficients $\hat\beta$. Does it change the fitted propensity scores $\Phi(X_i^{\top}\hat\beta)$? Explain why or why not.
 (b) Newton-CG reported `success = True` with the raw regressors. Name two checks you could run to find out that it had not found the minimum.
 
-### Lab 3 — Synthetic control weights with `cvxpy`
+### Lab 3 — Synthetic control weights with cvxpy
 
 **The idea of synthetic control.** In 1993 Texas expanded its prison capacity a lot. We want to know how this changed the number of Black men in prison. Only one state is treated, so we cannot compare treated and untreated groups as before. No single other state looks like Texas before 1993, but a **weighted average** of several states might. Synthetic control chooses the weights so that the weighted average tracks Texas before 1993. After 1993, the gap between Texas and this "synthetic Texas" estimates the effect (Abadie, Diamond and Hainmueller, 2010, and Mixtape, Chapter 11).
 
@@ -354,7 +354,7 @@ The left panel is the comparison without synthetic control. Before 1993, Texas a
 **Question 3.** (a) Texas has pre-1993 outcomes $(2, 4)$ in two years. Donor A has $(1, 3)$ and donor B has $(3, 5)$. Find the weights by hand.
 (b) Now Texas has $(6, 8)$, larger than every donor in both years. Can any weights with $w_j \ge 0$ and $\sum_j w_j = 1$ fit it exactly? What does this say about synthetic control when the treated unit is extreme (Texas has more prisoners than most states)?
 
-### Lab 4 — Which optimizer when? `scipy.optimize.minimize`, global methods, and `cvxpy`
+### Lab 4 — Which optimizer when? scipy.optimize.minimize, global methods, and cvxpy
 
 ```python
 # Data: the NSW-CPS sample of Lab 2 with 19 regressors, and the Texas data of Lab 3. Several optimizers on each problem.
