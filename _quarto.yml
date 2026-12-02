@@ -46,7 +46,7 @@ website:
         href: week7.qmd
       - text: "Week 8: Double/Debiased Machine Learning"
         href: week8.qmd
-      - text: "Week 9: Scientific Computing - Convex Optimization and Parallel Computing"
+      - text: "Week 9: Scientific Computing for Causal Inference"
         href: week9.qmd
   page-footer:
     center: "© 2026 Yoon Choi · Built with [Quarto](https://quarto.org)"
