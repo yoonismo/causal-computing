@@ -79,14 +79,6 @@ print("cores on this computer:", joblib.cpu_count(), "  cores we use (N_JOBS):",
 cores on this computer: 4   cores we use (N_JOBS): 3
 ```
 
-**Reading the code.**
-
-- `scipy.optimize` minimizes functions and `scipy.stats` has the normal distribution. We use both in Part 1.
-- `cvxpy` solves **convex** optimization problems written almost as they read on paper. We use it for synthetic control weights in Part 1.
-- `joblib` runs independent jobs on several cores, as in Week 8. `N_JOBS` is about three quarters of the cores of your computer.
-- `texas`, `nsw_mixtape` and `cps_mixtape` are data sets from the Mixtape (Chapters 11 and 5 of the online edition).
-- If `import cvxpy` fails, run `uv pip install cvxpy` in the terminal and restart the kernel.
-
 ## From Weeks 7 and 8 to Week 9
 
 Every estimate in this course was computed by a computer, and the computer used one of three kinds of numerical method:
@@ -165,14 +157,7 @@ global search (differential evolution): x = -0.753, f(x) = -0.396
 
 ![](images/week9/two_valleys.png)
 
-**Reading the code.**
-
-- `f` is $f(x) = x^4 - x^2 + 0.2x$, a function with two valleys.
-- `optimize.minimize(..., x0=[start], method="BFGS")` starts BFGS at `start`. `result.x[0]` is where it stops and `result.fun` is the value of $f$ there. BFGS stops are the orange dots.
-- `method="Newton-CG"` is a second local method, which also uses the curvature of $f$. `jac=f_prime` gives it the slope $f'(x)$. Its stops are the blue crosses, and each start prints one line for each method.
-- `optimize.differential_evolution(..., bounds=[(-1.2, 1.2)])` is a **global** search: it spreads many trial points over the whole interval and does not use the slope. It is slower, but it is not trapped by the starting point.
-
-BFGS stops in the left valley or the right valley depending on where it starts. Only the left valley is the global minimum. The global search finds it.
+BFGS (orange dots) and Newton-CG (blue crosses) stop in the left valley or the right valley depending on where they start. Only the left valley is the global minimum. The global search `differential_evolution` spreads many trial points over the whole interval and does not use the slope, so it is not trapped by the starting point and finds the left valley.
 
 **Watching the starting point decide.** Between the two valleys, $f'(x) = 0$ at $x^\ast \approx 0.1021$, the top of the hill (a **local maximum**). A ball placed just left of it rolls into the left valley, and a ball placed just right of it rolls into the right valley. The next cell starts two balls at $0.102$ and $0.103$, only $0.001$ apart, on the two sides of $x^\ast$.
 
@@ -231,18 +216,10 @@ start 0.103: gradient descent ends at x =  0.650, BFGS ends at x =  0.650
 
 ![](images/week9/rolling_balls.gif)
 
-**Reading the code.**
-
-- `f_prime` from the cell above is $f'(x)$. Each pass of the inner loop is one gradient descent step, and `paths` keeps the 66 positions of each ball.
-- `animation.FuncAnimation(fig, draw, frames=...)` calls `draw(k)` once for each frame `k`, and `draw` moves each ball to $(x_k, f(x_k))$. `movie.to_jshtml()` turns the frames into a small player with play, pause and step buttons inside the notebook. `plt.close(fig)` stops the last frame from appearing a second time as a still picture.
-- The printed lines compare where gradient descent and BFGS end from the same two starts.
-
 At step 0 the two balls sit on top of each other, because $0.001$ is too small to see. Near $x^\ast$ the slope is almost 0, so both balls hardly move at first. But at every step the distance from $x^\ast$ grows by about the factor $1 + \eta \, |f''(x^\ast)| \approx 1.19$, and the tiny difference ends in two different valleys. A start near a hilltop is the worst place to start: the answer depends on digits that you might not even know.
 
 **Question 1.** (a) Use $f''(x)$ to show that $f(x) = x^4 - x^2 + 0.2x$ is not convex.
 (b) Is $g(x) = x^4 + x^2$ convex? How many local minima does it have? Change `f` to $g$ in the cell and check.
-
-*Your answer to Question 1:*
 
 ### Lab 2 — A probit propensity score by maximum likelihood
 
@@ -302,25 +279,12 @@ standardized  Newton-CG  success = True   steps =  15  -log L =   507.479
 statsmodels Probit (standardized): -log L = 507.479
 ```
 
-**Reading the code.**
-
-- `ps_data` stacks the treated NSW men and the CPS men, and `d_ps` is $D_i$ (1 for NSW, 0 for CPS).
-- `X_raw` has a column of ones and nine regressors: age, age squared, years of education, Black, Hispanic, married, no high school degree, and real earnings in 1974 and 1975 (in dollars).
-- `X_std = X_raw.copy()` makes a new array with the same numbers. A NumPy array can be changed in place, and `X_std = X_raw` without `.copy()` would only give the same array a second name. The next line would then overwrite the columns of `X_raw` too, and the "raw" fit below would silently use standardized regressors.
-- In the next line, `[:, 1:]` selects every row and every column except the first (the column of ones), and `axis=0` computes one mean and one standard deviation for each column. So each regressor is standardized with its own mean and standard deviation. The column of ones is left alone, because its standard deviation is 0.
-- `probit_nll` is $\ell(\beta)$. `stats.norm.logcdf(t)` computes $\log \Phi(t)$ directly, which stays accurate when $\Phi(t)$ is extremely close to 0.
-- `probit_gradient` is the slope of $\ell(\beta)$, which we give to the optimizers with `jac=`. Its formula uses the ratio $\phi(t)/\Phi(t)$ of the normal density to the normal CDF.
-- `result.success` is the optimizer's own report of whether it converged, `result.nit` is the number of steps, and `result.fun` is $\ell(\hat\beta)$ at the point where it stopped.
-- `sm.Probit(...).fit()` is the `statsmodels` probit, as a check.
-
 With the raw regressors the condition number is huge. BFGS reports `success = False` (it stops because it cannot make progress with the precision it has), and Newton-CG reports `success = True` at a value of $-\log L$ far above the true minimum. This is a **false convergence**: the optimizer says it is done, but it is not at the minimum. After standardizing, both optimizers reach the same minimum as `statsmodels`.
 
 The problem is convex in both cases. The only difference is the scale of the columns, which makes the problem ill-conditioned, as in Week 8, Section 4.2. Two lessons: put your regressors on similar scales before you optimize, and never trust `success = True` alone.
 
 **Question 2.** (a) Standardizing the regressors changed the coefficients $\hat\beta$. Does it change the fitted propensity scores $\Phi(X_i^{\top}\hat\beta)$? Explain why or why not.
 (b) Newton-CG reported `success = True` with the raw regressors. Name two checks you could run to find out that it had not found the minimum.
-
-*Your answer to Question 2:*
 
 ### Lab 3 — Synthetic control weights with `cvxpy`
 
@@ -381,21 +345,12 @@ pre-1993 RMSPE (thousands): 0.863
 
 ![](images/week9/texas_synthetic.png)
 
-**Reading the code.**
-
-- `prison` is a table with one row per year and one column per state, and `pre` marks the years before 1993. We divide by 1,000 because squares of numbers in the tens of thousands are badly scaled for the solver (as with the probit in Lab 2).
-- `w = cp.Variable(J, nonneg=True)` declares the unknown weights $w_j$ with $w_j \ge 0$.
-- `cp.sum_squares(...)` is the objective $\sum_{t < 1993} \big( Y_{1t} - \sum_j w_j Y_{jt} \big)^2$, and `[cp.sum(w) == 1]` is the constraint $\sum_j w_j = 1$.
-- `problem.solve(solver=cp.CLARABEL)` sends the problem to a solver (Clarabel) and stores the solution in `w.value`.
-- The **RMSPE** (root mean squared prediction error) before 1993 is $\sqrt{\frac{1}{T_0}\sum_{t < 1993} \big( Y_{1t} - \sum_j \hat w_j Y_{jt} \big)^2}$, how far synthetic Texas is from Texas on average before the treatment.
-- `Y_donors.mean(axis=1)` is the simple average of the 50 other states in each year, every state with weight $1/50$.
+The **RMSPE** (root mean squared prediction error) before 1993, $\sqrt{\frac{1}{T_0}\sum_{t < 1993} \big( Y_{1t} - \sum_j \hat w_j Y_{jt} \big)^2}$, measures how far synthetic Texas is from Texas on average before the treatment.
 
 The left panel is the comparison without synthetic control. Before 1993, Texas already had about four times as many Black men in prison as the average state (from about 15 to 28 thousand, against 4 to 7 thousand), and the gap was growing. So the gap after 1993 mixes this old difference with the effect of the prison expansion, and the simple average cannot isolate the effect of the intervention. The right panel uses the weights chosen by `cvxpy`. A few large states get all the weight. Synthetic Texas follows Texas closely before 1993, so the gap that opens up after 1993 is a much more credible estimate of the effect.
 
 **Question 3.** (a) Texas has pre-1993 outcomes $(2, 4)$ in two years. Donor A has $(1, 3)$ and donor B has $(3, 5)$. Find the weights by hand.
 (b) Now Texas has $(6, 8)$, larger than every donor in both years. Can any weights with $w_j \ge 0$ and $\sum_j w_j = 1$ fit it exactly? What does this say about synthetic control when the treated unit is extreme (Texas has more prisoners than most states)?
-
-*Your answer to Question 3:*
 
 ## Part 2. Running a simulation on several cores
 
@@ -521,15 +476,7 @@ triangular   0.25 -0.012  0.063
              1.00 -0.698  0.034
 ```
 
-**Reading the code.**
-
-- `kernels`, `simulate_cubic` and `local_fit` are the ones from Week 7, Lab 4, with one change: `simulate_cubic(n, gen)` draws from the generator `gen` that we pass in, instead of the one global `rng`.
-- `one_repetition(seed)` is one repetition: it makes a generator from its own seed, draws one data set, and returns the 12 local linear estimates (3 kernels times 4 bandwidths).
-- `seeds = np.random.SeedSequence(481).spawn(n_reps)` creates 200 child seeds, one per repetition.
-- The serial line runs the repetitions one after another. `time.perf_counter()` reads a clock, so `time_serial` is the time in seconds.
-- `delayed(one_repetition)(s)` does **not** run the function. It packs the function and its argument into a task. `Parallel(n_jobs=N_JOBS)(...)` runs all the tasks on `N_JOBS` cores and returns the results in the original order.
-- `np.array_equal(serial, parallel)` checks that the two runs gave exactly the same 200 × 12 numbers.
-- The table has the bias and the standard error for each kernel and bandwidth, as in Week 7. With 200 data sets instead of 500, the numbers are close to the Week 7 table but not identical.
+The table has the bias and the standard error for each kernel and bandwidth, as in Week 7, now from 200 data sets instead of 500.
 
 The parallel run is faster, though not `N_JOBS` times faster, because starting the workers and sending them the tasks takes time. The results are **identical**, because repetition $r$ draws from its own stream `seeds[r]` no matter which core runs it.
 
