@@ -204,6 +204,8 @@ def draw(k):
     return balls
 
 
+draw(0)
+fig.tight_layout()
 movie = animation.FuncAnimation(fig, draw, frames=len(paths[0]), interval=100)
 plt.close(fig)
 HTML(movie.to_jshtml())
@@ -352,6 +354,160 @@ The left panel is the comparison without synthetic control. Before 1993, Texas a
 **Question 3.** (a) Texas has pre-1993 outcomes $(2, 4)$ in two years. Donor A has $(1, 3)$ and donor B has $(3, 5)$. Find the weights by hand.
 (b) Now Texas has $(6, 8)$, larger than every donor in both years. Can any weights with $w_j \ge 0$ and $\sum_j w_j = 1$ fit it exactly? What does this say about synthetic control when the treated unit is extreme (Texas has more prisoners than most states)?
 
+### Lab 4 — Which optimizer when? `scipy.optimize.minimize`, global methods, and `cvxpy`
+
+```python
+# Data: the NSW-CPS sample of Lab 2 with 19 regressors, and the Texas data of Lab 3. Several optimizers on each problem.
+def run(label, fn):
+    start = time.perf_counter()
+    out = fn()
+    return {"method": label, **out, "seconds": time.perf_counter() - start}
+
+
+# Problem A: a penalized logit propensity score (convex, 20 parameters)
+u74 = (ps_data["re74"] == 0).astype(float)
+u75 = (ps_data["re75"] == 0).astype(float)
+Z = np.column_stack([
+    ps_data["age"], ps_data["age"]**2, ps_data["age"]**3, ps_data["educ"], ps_data["educ"]**2,
+    ps_data["black"], ps_data["hisp"], ps_data["marr"], ps_data["nodegree"],
+    ps_data["re74"], ps_data["re75"], ps_data["re74"]**2, ps_data["re75"]**2, u74, u75,
+    ps_data["educ"] * ps_data["re74"], ps_data["age"] * ps_data["black"],
+    ps_data["black"] * u74, ps_data["marr"] * u75,
+])
+X_big = np.column_stack([np.ones(len(d_ps)), (Z - Z.mean(axis=0)) / Z.std(axis=0)])
+p = X_big.shape[1]
+lam = 10.0
+penalized = np.r_[0.0, np.ones(p - 1)]   # 0 for the intercept, which is not penalized
+
+
+def logit_nll(b):
+    index = X_big @ b
+    return np.sum(np.logaddexp(0, index) - d_ps * index)
+
+
+def logit_gradient(b):
+    return X_big.T @ (1 / (1 + np.exp(-(X_big @ b))) - d_ps)
+
+
+objectives = {
+    "ridge": (lambda b: logit_nll(b) + lam / 2 * np.sum((penalized * b) ** 2),
+              lambda b: logit_gradient(b) + lam * penalized * b),
+    "lasso": (lambda b: logit_nll(b) + lam * np.sum(np.abs(penalized * b)),
+              lambda b: logit_gradient(b) + lam * penalized * np.sign(b)),
+}
+
+
+def summary(b, F, evaluations, success):
+    return {"objective": F(b), "coefficients exactly 0": int(np.sum(np.abs(b[1:]) < 1e-6)),
+            "evaluations": evaluations, "success": bool(success)}
+
+
+def by_cvxpy(kind):
+    b = cp.Variable(p)
+    index = X_big @ b
+    penalty = lam / 2 * cp.sum_squares(b[1:]) if kind == "ridge" else lam * cp.norm1(b[1:])
+    problem = cp.Problem(cp.Minimize(cp.sum(cp.logistic(index)) - d_ps @ index + penalty))
+    problem.solve(solver=cp.CLARABEL)
+    return summary(b.value, objectives[kind][0], np.nan, problem.status == "optimal")
+
+
+def by_split_lbfgsb():
+    # Lasso with b_j = plus_j - minus_j, plus_j >= 0, minus_j >= 0: smooth, with bounds
+    F = objectives["lasso"][0]
+    to_b = lambda z: np.r_[z[0], z[1:p] - z[p:]]
+    smooth = lambda z: logit_nll(to_b(z)) + lam * np.sum(z[1:])
+    smooth_gradient = lambda z: np.r_[logit_gradient(to_b(z)), -logit_gradient(to_b(z))[1:]] + np.r_[0.0, np.full(2 * (p - 1), lam)]
+    r = optimize.minimize(smooth, np.zeros(2 * p - 1), jac=smooth_gradient, method="L-BFGS-B",
+                          bounds=[(None, None)] + [(0, None)] * (2 * (p - 1)), options={"ftol": 1e-12, "gtol": 1e-8})
+    return summary(to_b(r.x), F, r.nfev, r.success)
+
+
+zeros = np.zeros(p)
+for kind in ["ridge", "lasso"]:
+    F, G = objectives[kind]
+    from_scipy = lambda r: summary(r.x, F, r.nfev, r.success)
+    rows = [
+        run("cvxpy (Clarabel)", lambda: by_cvxpy(kind)),
+        run("minimize BFGS, exact gradient", lambda: from_scipy(optimize.minimize(F, zeros, jac=G, method="BFGS"))),
+        run("minimize Newton-CG, exact gradient", lambda: from_scipy(optimize.minimize(F, zeros, jac=G, method="Newton-CG"))),
+        run("minimize Nelder-Mead", lambda: from_scipy(optimize.minimize(F, zeros, method="Nelder-Mead", options={"maxiter": 20000, "maxfev": 20000}))),
+        run("differential_evolution, box [-10, 10], no polish", lambda: from_scipy(optimize.differential_evolution(F, [(-10, 10)] * p, seed=1, maxiter=50, polish=False))),
+    ]
+    if kind == "ridge":
+        rows.insert(2, run("minimize BFGS, numerical gradient", lambda: from_scipy(optimize.minimize(F, zeros, method="BFGS"))))
+        rows.insert(3, run("minimize L-BFGS-B, exact gradient", lambda: from_scipy(optimize.minimize(F, zeros, jac=G, method="L-BFGS-B"))))
+    else:
+        rows.insert(2, run("minimize L-BFGS-B, split b = plus - minus", by_split_lbfgsb))
+    print(f"A. Logit propensity score with a {kind} penalty (convex, {p} parameters, lambda = {lam:g}):")
+    print(pd.DataFrame(rows).round(3).to_string(index=False, na_rep="-"))
+    print()
+
+# Problem B: the Texas synthetic control weights of Lab 3 (convex, 50 weights, constraints)
+A_pre, b_pre = Y_donors[pre].to_numpy(), y_texas[pre].to_numpy()
+J = A_pre.shape[1]
+sse = lambda w: np.sum((b_pre - A_pre @ w) ** 2)
+
+
+def by_cvxpy_weights():
+    w = cp.Variable(J, nonneg=True)
+    problem = cp.Problem(cp.Minimize(cp.sum_squares(b_pre - A_pre @ w)), [cp.sum(w) == 1])
+    problem.solve(solver=cp.CLARABEL)
+    return w.value
+
+
+def by_slsqp():
+    r = optimize.minimize(sse, np.full(J, 1 / J), method="SLSQP", bounds=[(0, 1)] * J,
+                          constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}])
+    return r.x
+
+
+def by_penalty_bfgs():
+    r = optimize.minimize(lambda w: sse(w) + 1e3 * (w.sum() - 1) ** 2, np.full(J, 1 / J), method="BFGS")
+    return r.x
+
+
+resB = lambda w: {"pre-1993 SSE": sse(w), "sum of weights - 1": w.sum() - 1, "most negative weight": w.min()}
+rows = [run("cvxpy (Clarabel)", lambda: resB(by_cvxpy_weights())),
+        run("minimize SLSQP (bounds + equality)", lambda: resB(by_slsqp())),
+        run("minimize BFGS, constraints as a penalty", lambda: resB(by_penalty_bfgs()))]
+print("B. Synthetic control weights (convex, 50 weights, w >= 0 and sum to 1):")
+print(pd.DataFrame(rows).round(4).to_string(index=False))
+```
+
+```
+A. Logit propensity score with a ridge penalty (convex, 20 parameters, lambda = 10):
+                                          method  objective  coefficients exactly 0  evaluations  success  seconds
+                                cvxpy (Clarabel)    487.471                       0            -     True    2.856
+                   minimize BFGS, exact gradient    487.471                       0        107.0     True    0.075
+               minimize BFGS, numerical gradient    487.471                       0       2646.0     True    0.826
+               minimize L-BFGS-B, exact gradient    487.471                       0         55.0     True    0.036
+              minimize Newton-CG, exact gradient    487.471                       0         16.0     True    0.066
+                            minimize Nelder-Mead    648.810                       0      10035.0     True    3.048
+differential_evolution, box [-10, 10], no polish   1657.769                       0      15300.0    False    7.099
+
+A. Logit propensity score with a lasso penalty (convex, 20 parameters, lambda = 10):
+                                          method  objective  coefficients exactly 0  evaluations  success  seconds
+                                cvxpy (Clarabel)    515.496                       9            -     True    2.613
+                   minimize BFGS, exact gradient    515.554                       0        149.0    False    0.098
+       minimize L-BFGS-B, split b = plus - minus    515.496                       9        115.0     True    0.116
+              minimize Newton-CG, exact gradient    520.877                       0         38.0     True    0.334
+                            minimize Nelder-Mead    909.567                       0       9501.0     True    2.896
+differential_evolution, box [-10, 10], no polish   1238.745                       0      15300.0    False    7.672
+
+B. Synthetic control weights (convex, 50 weights, w >= 0 and sum to 1):
+                                 method  pre-1993 SSE  sum of weights - 1  most negative weight  seconds
+                       cvxpy (Clarabel)        5.9567                -0.0                0.0000   0.0117
+     minimize SLSQP (bounds + equality)        5.9567                 0.0                0.0000   0.0091
+minimize BFGS, constraints as a penalty        0.0000                -0.0               -0.7132   0.0477
+```
+
+A practical order:
+
+1. If the problem is convex and you can write it in `cvxpy`, use `cvxpy`. If it is also smooth and large, a gradient method gives the same answer faster.
+2. Otherwise, if it is smooth, use a gradient method in `minimize`, give it the exact gradient if you can, standardize the variables, and restart from a few different points to check.
+3. If you expect several minima and there are only a few parameters, use a global method, then refine its answer with a local method.
+4. Use derivative-free methods only when the function has no useful slope.
+
 ## Part 2. Running a simulation on several cores
 
 Our simulations repeat the same experiment many times on new data sets. The repetitions do not depend on each other, so they could run at the same time on different cores of the computer. A task like this is called **embarrassingly parallel**.
@@ -400,9 +556,9 @@ for name in kernels:
         se = est.std()
 ```
 
-Every pass through the first loop is one repetition, one deposition in the story above. No pass depends on another pass, so the passes can be shared among the cores. Lab 4 runs this loop on several cores.
+Every pass through the first loop is one repetition, one deposition in the story above. No pass depends on another pass, so the passes can be shared among the cores. Lab 5 runs this loop on several cores.
 
-### Lab 4 — The Week 7 kernel simulation on several cores
+### Lab 5 — The Week 7 kernel simulation on several cores
 
 In Week 7, Lab 4 we drew 500 new data sets from the cubic model of Week 7, Lab 2 and fit a local linear regression with three kernels and four bandwidths to each one. That cell took about half a minute. Here we run the same experiment with 200 data sets, first one repetition after another (**serial**), then on `N_JOBS` cores (**parallel**).
 
@@ -459,7 +615,7 @@ print(pd.DataFrame({"bias": serial.mean(axis=0) - 2, "se": serial.std(axis=0)}, 
 ```
 
 ```
-serial: 11.9 s   parallel on 3 cores: 5.1 s   identical results: True
+serial: 11.7 s   parallel on 3 cores: 4.7 s   identical results: True
                     bias     se
 kernel       h                 
 uniform      0.25 -0.025  0.058
