@@ -1,0 +1,548 @@
+---
+title: "Week 9: Scientific Computing for Causal Inference"
+---
+
+## Goal for today
+
+After this class, you will be able to:
+
+- tell a convex optimization problem from a non-convex one, and explain why the difference matters for an optimizer,
+- estimate a probit propensity score by maximum likelihood with your own code, and check whether the optimizer really found the minimum,
+- compute synthetic control weights with the package `cvxpy`, and
+- run a Monte Carlo simulation on several cores with `joblib`, with random numbers that give the same results every time.
+
+## Get the starter repository
+
+All the code on this page is in the notebook `week9.ipynb` in the [`week9-starter`](https://github.com/yoonismo/week9-starter) repository. Make your own copy the same way as in Week 1, Lab 1.
+
+1. Open the [`week9-starter`](https://github.com/yoonismo/week9-starter) repository on GitHub and click **Use this template** → **Create a new repository**. Create it in *your* account and name it `week9`.
+2. On *your* new repository, click the green **Code** button and copy the HTTPS address. For a student whose GitHub username is `jdoe`, it is `https://github.com/jdoe/week9.git`.
+3. In the Terminal, move into your course folder:
+
+    ```bash
+    cd ~/ECON481
+    ```
+
+    Windows:
+
+    ```powershell
+    cd ~\ECON481
+    ```
+
+4. Clone your copy (use **your own** address):
+
+    ```bash
+    git clone https://github.com/jdoe/week9.git
+    ```
+
+5. This week also uses `cvxpy` (convex optimization) and `joblib` (running repetitions on several cores, as in Week 8). Activate the course environment and install the packages (the ones you already have are skipped):
+
+    ```bash
+    source ~/ECON481/.venv/bin/activate
+    uv pip install pandas causaldata statsmodels matplotlib scipy cvxpy joblib
+    ```
+
+    Windows:
+
+    ```powershell
+    ~\ECON481\.venv\Scripts\activate
+    uv pip install pandas causaldata statsmodels matplotlib scipy cvxpy joblib
+    ```
+
+6. In Visual Studio Code, choose **File → Open Folder…** and open the new `week9` folder (the folder, not just one file).
+7. Open `week9.ipynb`. Click **Select Kernel** → **Jupyter Kernel…** → **ECON 481 (Python 3.12)**.
+
+Run the cells in order, and write your answers to the questions in the notebook. All data sets come with the `causaldata` package. Part 2 times code on your computer, so your times will differ from the ones on this page.
+
+First, the packages, the random seed, and the number of cores. `cvxpy` is new this week.
+
+```python
+# No data here: packages, the random seed, and the number of cores.
+import time
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from scipy import optimize, stats
+import cvxpy as cp
+import joblib
+from joblib import Parallel, delayed
+from causaldata import texas, nsw_mixtape, cps_mixtape
+
+rng = np.random.default_rng(481)
+N_JOBS = max(1, int(0.75 * joblib.cpu_count()))
+print("cores on this computer:", joblib.cpu_count(), "  cores we use (N_JOBS):", N_JOBS)
+```
+
+```
+cores on this computer: 4   cores we use (N_JOBS): 3
+```
+
+**Reading the code.**
+
+- `scipy.optimize` minimizes functions and `scipy.stats` has the normal distribution. We use both in Part 1.
+- `cvxpy` solves **convex** optimization problems written almost as they read on paper. We use it for synthetic control weights in Part 1.
+- `joblib` runs independent jobs on several cores, as in Week 8. `N_JOBS` is about three quarters of the cores of your computer.
+- `texas`, `nsw_mixtape` and `cps_mixtape` are data sets from the Mixtape (Chapters 11 and 5 of the online edition).
+- If `import cvxpy` fails, run `uv pip install cvxpy` in the terminal and restart the kernel.
+
+## From Weeks 7 and 8 to Week 9
+
+Every estimate in this course was computed by a computer, and the computer used one of three kinds of numerical method:
+
+- **solving linear equations**: OLS solves $(X^{\top}X)\hat b = X^{\top}Y$, which has a closed-form solution.
+- **optimization**: maximum likelihood (the logit and probit propensity scores of Week 4) and Lasso (Week 8) minimize a function.
+- **Monte Carlo**: every simulation in which we drew many data sets and averaged the estimates.
+
+Usually we do not think about these methods, because a package runs them for us. But we already met two problems where the numerical method mattered.
+
+1. In Week 8, Section 4.2, OLS became extremely noisy when $W^{\top}W$ was **ill-conditioned**, and we measured this with the **condition number**. The same problem can make an optimizer stop at the wrong answer (Part 1, Lab 2).
+2. In Week 7, Lab 4, the kernel simulation took about half a minute, and in Week 8 we ran the DML folds on several cores without explaining how that works (Part 2).
+
+**Scientific computing** is the use of numerical methods on a computer to answer quantitative questions. Its point is captured by a line that the OSE Scientific Computing course quotes from Richard Hamming: "The purpose of (scientific) computing is insight, not numbers." Today we take two ideas from that course, optimization and parallel Monte Carlo, and use each one to explain or fix one of the problems above.
+
+## Part 1. Optimization and convexity
+
+Maximum likelihood, Lasso, and synthetic control all choose numbers by minimizing a function. An **optimizer** is an algorithm that searches for the minimum. We need to classify a given problem into the following:
+
+- whether it is convex or not, 
+- whether it is constrained or not, and 
+- whether it is smooth or not. 
+
+### Lab 1 — Local and global minima
+
+**Intuition.** An optimizer walks downhill from a starting point and stops where the ground is flat. If the landscape has one valley, it finds the bottom wherever it starts. If it has several valleys, where it stops depends on where it started.
+
+**Definitions.**
+
+- A function $f$ is **convex** if the straight line between any two points on its graph lies on or above the graph: 
+
+$$
+f(\lambda a + (1 - \lambda) b) \le \lambda f(a) + (1 - \lambda) f(b)
+$$ 
+
+for all $a, b$ and all $\lambda \in [0, 1]$. For a function of one variable with a second derivative, this holds exactly when $f''(x) \ge 0$ everywhere.
+
+- A **local minimum** is a point with no lower value nearby. A **global minimum** has no lower value anywhere.
+- **For a convex function, every local minimum is a global minimum.** So an optimizer that stops at a minimum of a convex function has found the best answer.
+- **BFGS** is a standard optimizer that uses the slope (gradient) of $f$ to decide where to step next. It finds a local minimum near its starting point.
+
+The following simulation shows that local optimization methods such as `BFGS` find local minima, which can be global minima depending on the choice of their starting point, whereas global optimization methods such as `differential_evolution` or `dual_annealing` search the whole range of $x$ that we give them and usually find the global minimum, at a higher computational cost.
+
+```python
+# No data here: a function of one variable with two valleys.
+f = lambda x: x**4 - x**2 + 0.2 * x
+f_prime = lambda y: 4*y**3 - 2*y + 0.2
+grid = np.linspace(-1.2, 1.2, 400)
+plt.figure(figsize=(6, 3.5))
+plt.plot(grid, f(grid), color="black")
+for start in [-1.0, -0.2, 0.3, 0.5]:
+    result_bfgs = optimize.minimize(lambda v: f(v[0]), x0=[start], method="BFGS")
+    result_newton = optimize.minimize(lambda v: f(v[0]), x0=[start], method="Newton-CG", jac=f_prime)
+    plt.plot(result_bfgs.x[0], result_bfgs.fun, "o", color="#eb6834")
+    plt.plot(result_newton.x[0], result_newton.fun, "x", color="#2a78d6", markersize=10)
+    print(f"start {start:5.1f}, BFGS      -> stops at x = {result_bfgs.x[0]:6.3f}, f(x) = {result_bfgs.fun:6.3f}")
+    print(f"start {start:5.1f}, Newton-CG -> stops at x = {result_newton.x[0]:6.3f}, f(x) = {result_newton.fun:6.3f}")
+search = optimize.differential_evolution(lambda v: f(v[0]), bounds=[(-1.2, 1.2)], seed=1)
+print(f"global search (differential evolution): x = {search.x[0]:6.3f}, f(x) = {search.fun:6.3f}")
+plt.xlabel("x")
+plt.ylabel("f(x)")
+plt.show()
+```
+
+```
+start  -1.0, BFGS      -> stops at x = -0.753, f(x) = -0.396
+start  -1.0, Newton-CG -> stops at x = -0.753, f(x) = -0.396
+start  -0.2, BFGS      -> stops at x = -0.753, f(x) = -0.396
+start  -0.2, Newton-CG -> stops at x = -0.753, f(x) = -0.396
+start   0.3, BFGS      -> stops at x =  0.650, f(x) = -0.114
+start   0.3, Newton-CG -> stops at x =  0.650, f(x) = -0.114
+start   0.5, BFGS      -> stops at x =  0.650, f(x) = -0.114
+start   0.5, Newton-CG -> stops at x =  0.650, f(x) = -0.114
+global search (differential evolution): x = -0.753, f(x) = -0.396
+```
+
+![](images/week9/two_valleys.png)
+
+**Reading the code.**
+
+- `f` is $f(x) = x^4 - x^2 + 0.2x$, a function with two valleys.
+- `optimize.minimize(..., x0=[start], method="BFGS")` starts BFGS at `start`. `result.x[0]` is where it stops and `result.fun` is the value of $f$ there. BFGS stops are the orange dots.
+- `method="Newton-CG"` is a second local method, which also uses the curvature of $f$. `jac=f_prime` gives it the slope $f'(x)$. Its stops are the blue crosses, and each start prints one line for each method.
+- `optimize.differential_evolution(..., bounds=[(-1.2, 1.2)])` is a **global** search: it spreads many trial points over the whole interval and does not use the slope. It is slower, but it is not trapped by the starting point.
+
+BFGS stops in the left valley or the right valley depending on where it starts. Only the left valley is the global minimum. The global search finds it.
+
+**Watching the starting point decide.** Between the two valleys, $f'(x) = 0$ at $x^\ast \approx 0.1021$, the top of the hill (a **local maximum**). A ball placed just left of it rolls into the left valley, and a ball placed just right of it rolls into the right valley. The next cell starts two balls at $0.102$ and $0.103$, only $0.001$ apart, on the two sides of $x^\ast$.
+
+The balls move by **gradient descent**, the simplest downhill rule. From the current point $x_k$, take a step against the slope:
+
+$$
+x_{k+1} = x_k - \eta \, f'(x_k),
+$$
+
+where the **step size** $\eta$ is a small number (here $\eta = 0.1$). Gradient descent behaves like a ball in thick honey: it always moves downhill, it moves faster where the ground is steeper, and it stops where $f'(x) = 0$. BFGS follows the same idea, but it also learns the curvature of $f$ from its past steps, so it needs fewer steps.
+
+```python
+# No data here: gradient descent on f from two starting points 0.001 apart, shown as two rolling balls.
+from matplotlib import animation
+from IPython.display import HTML
+
+step_size = 0.1
+starts = [0.102, 0.103]
+paths = []
+for x in starts:
+    path = [x]
+    for k in range(65):
+        x = x - step_size * f_prime(x)
+        path.append(x)
+    paths.append(np.array(path))
+
+for start, path in zip(starts, paths):
+    end_bfgs = optimize.minimize(lambda v: f(v[0]), x0=[start], method="BFGS").x[0]
+    print(f"start {start:.3f}: gradient descent ends at x = {path[-1]:6.3f}, BFGS ends at x = {end_bfgs:6.3f}")
+
+fig, ax = plt.subplots(figsize=(6, 3.5), dpi=72)
+ax.plot(grid, f(grid), color="black")
+balls = [ax.plot([], [], "o", markersize=11, color=color, label=f"start {start:.3f}")[0]
+         for start, color in zip(starts, ["#2a78d6", "#eb6834"])]
+ax.legend(loc="upper center")
+ax.set_xlabel("x")
+ax.set_ylabel("f(x)")
+
+
+def draw(k):
+    for ball, path in zip(balls, paths):
+        ball.set_data([path[k]], [f(path[k])])
+    ax.set_title(f"step {k}:   x = {paths[0][k]:.4f}   and   x = {paths[1][k]:.4f}")
+    return balls
+
+
+movie = animation.FuncAnimation(fig, draw, frames=len(paths[0]), interval=100)
+plt.close(fig)
+HTML(movie.to_jshtml())
+```
+
+```
+start 0.102: gradient descent ends at x = -0.753, BFGS ends at x = -0.753
+start 0.103: gradient descent ends at x =  0.650, BFGS ends at x =  0.650
+```
+
+![](images/week9/rolling_balls.gif)
+
+**Reading the code.**
+
+- `f_prime` from the cell above is $f'(x)$. Each pass of the inner loop is one gradient descent step, and `paths` keeps the 66 positions of each ball.
+- `animation.FuncAnimation(fig, draw, frames=...)` calls `draw(k)` once for each frame `k`, and `draw` moves each ball to $(x_k, f(x_k))$. `movie.to_jshtml()` turns the frames into a small player with play, pause and step buttons inside the notebook. `plt.close(fig)` stops the last frame from appearing a second time as a still picture.
+- The printed lines compare where gradient descent and BFGS end from the same two starts.
+
+At step 0 the two balls sit on top of each other, because $0.001$ is too small to see. Near $x^\ast$ the slope is almost 0, so both balls hardly move at first. But at every step the distance from $x^\ast$ grows by about the factor $1 + \eta \, |f''(x^\ast)| \approx 1.19$, and the tiny difference ends in two different valleys. A start near a hilltop is the worst place to start: the answer depends on digits that you might not even know.
+
+**Question 1.** (a) Use $f''(x)$ to show that $f(x) = x^4 - x^2 + 0.2x$ is not convex.
+(b) Is $g(x) = x^4 + x^2$ convex? How many local minima does it have? Change `f` to $g$ in the cell and check.
+
+*Your answer to Question 1:*
+
+### Lab 2 — A probit propensity score by maximum likelihood
+
+In Week 4 we estimated propensity scores with a package. Here we write the likelihood ourselves and let `scipy` minimize it. The data: the 185 treated men of the NSW job training experiment and 15,992 men from the Current Population Survey (CPS) as the comparison group (Mixtape, Chapter 5).
+
+**The model.** The **probit** propensity score is $P(D_i = 1 \mid X_i) = \Phi(X_i^{\top}\beta)$, where $\Phi$ is the cumulative distribution function of the standard normal distribution. Maximum likelihood chooses $\beta$ to make the observed treatments as likely as possible. Equivalently, it minimizes the **negative log-likelihood**
+
+$$
+\ell(\beta) = -\sum_{i=1}^n \Big[ D_i \log \Phi(X_i^{\top}\beta) + (1 - D_i) \log \Phi(-X_i^{\top}\beta) \Big].
+$$
+
+This function is **convex** in $\beta$, so if a minimum exists it is the global minimum. Any failure below is therefore a numerical problem, not a "wrong valley" problem.
+
+We fit the same model twice: once with the regressors in their raw units (earnings in dollars, age squared in years squared), and once with every regressor **standardized** (mean 0, standard deviation 1). We try two optimizers: BFGS from Lab 1, and Newton-CG, which also uses the curvature of $\ell$.
+
+```python
+# Data: NSW treated men and CPS men (Mixtape, Chapter 5).
+nsw = nsw_mixtape.load_pandas().data
+cps = cps_mixtape.load_pandas().data
+ps_data = pd.concat([nsw[nsw["treat"] == 1], cps])
+d_ps = ps_data["treat"].to_numpy()
+X_raw = np.column_stack([
+    np.ones(len(ps_data)), ps_data["age"], ps_data["age"]**2, ps_data["educ"], ps_data["black"],
+    ps_data["hisp"], ps_data["marr"], ps_data["nodegree"], ps_data["re74"], ps_data["re75"],
+])
+X_std = X_raw.copy()
+X_std[:, 1:] = (X_raw[:, 1:] - X_raw[:, 1:].mean(axis=0)) / X_raw[:, 1:].std(axis=0)
+
+
+def probit_nll(b, X, d):
+    index = X @ b
+    return -(d * stats.norm.logcdf(index) + (1 - d) * stats.norm.logcdf(-index)).sum()
+
+
+def probit_gradient(b, X, d):
+    index = X @ b
+    ratio_1 = np.exp(stats.norm.logpdf(index) - stats.norm.logcdf(index))
+    ratio_0 = np.exp(stats.norm.logpdf(index) - stats.norm.logcdf(-index))
+    return -X.T @ (d * ratio_1 - (1 - d) * ratio_0)
+
+
+print(f"condition number of X'X: raw {np.linalg.cond(X_raw.T @ X_raw):.1e}   standardized {np.linalg.cond(X_std.T @ X_std):.1e}")
+for label, X in [("raw", X_raw), ("standardized", X_std)]:
+    for method in ["BFGS", "Newton-CG"]:
+        result = optimize.minimize(probit_nll, np.zeros(X.shape[1]), args=(X, d_ps), jac=probit_gradient, method=method)
+        print(f"{label:<13} {method:<10} success = {str(result.success):<5}  steps = {result.nit:3d}  -log L = {result.fun:9.3f}")
+check = sm.Probit(d_ps, X_std).fit(disp=0)
+print("statsmodels Probit (standardized): -log L =", round(-check.llf, 3))
+```
+
+```
+condition number of X'X: raw 3.9e+10   standardized 2.1e+01
+raw           BFGS       success = False  steps =  41  -log L =   507.479
+raw           Newton-CG  success = True   steps =   4  -log L =  2915.785
+standardized  BFGS       success = True   steps =  56  -log L =   507.479
+standardized  Newton-CG  success = True   steps =  15  -log L =   507.479
+statsmodels Probit (standardized): -log L = 507.479
+```
+
+**Reading the code.**
+
+- `ps_data` stacks the treated NSW men and the CPS men, and `d_ps` is $D_i$ (1 for NSW, 0 for CPS).
+- `X_raw` has a column of ones and nine regressors: age, age squared, years of education, Black, Hispanic, married, no high school degree, and real earnings in 1974 and 1975 (in dollars).
+- `X_std = X_raw.copy()` makes a new array with the same numbers. A NumPy array can be changed in place, and `X_std = X_raw` without `.copy()` would only give the same array a second name. The next line would then overwrite the columns of `X_raw` too, and the "raw" fit below would silently use standardized regressors.
+- In the next line, `[:, 1:]` selects every row and every column except the first (the column of ones), and `axis=0` computes one mean and one standard deviation for each column. So each regressor is standardized with its own mean and standard deviation. The column of ones is left alone, because its standard deviation is 0.
+- `probit_nll` is $\ell(\beta)$. `stats.norm.logcdf(t)` computes $\log \Phi(t)$ directly, which stays accurate when $\Phi(t)$ is extremely close to 0.
+- `probit_gradient` is the slope of $\ell(\beta)$, which we give to the optimizers with `jac=`. Its formula uses the ratio $\phi(t)/\Phi(t)$ of the normal density to the normal CDF.
+- `result.success` is the optimizer's own report of whether it converged, `result.nit` is the number of steps, and `result.fun` is $\ell(\hat\beta)$ at the point where it stopped.
+- `sm.Probit(...).fit()` is the `statsmodels` probit, as a check.
+
+With the raw regressors the condition number is huge. BFGS reports `success = False` (it stops because it cannot make progress with the precision it has), and Newton-CG reports `success = True` at a value of $-\log L$ far above the true minimum. This is a **false convergence**: the optimizer says it is done, but it is not at the minimum. After standardizing, both optimizers reach the same minimum as `statsmodels`.
+
+The problem is convex in both cases. The only difference is the scale of the columns, which makes the problem ill-conditioned, as in Week 8, Section 4.2. Two lessons: put your regressors on similar scales before you optimize, and never trust `success = True` alone.
+
+**Question 2.** (a) Standardizing the regressors changed the coefficients $\hat\beta$. Does it change the fitted propensity scores $\Phi(X_i^{\top}\hat\beta)$? Explain why or why not.
+(b) Newton-CG reported `success = True` with the raw regressors. Name two checks you could run to find out that it had not found the minimum.
+
+*Your answer to Question 2:*
+
+### Lab 3 — Synthetic control weights with `cvxpy`
+
+**The idea of synthetic control.** In 1993 Texas expanded its prison capacity a lot. We want to know how this changed the number of Black men in prison. Only one state is treated, so we cannot compare treated and untreated groups as before. No single other state looks like Texas before 1993, but a **weighted average** of several states might. Synthetic control chooses the weights so that the weighted average tracks Texas before 1993. After 1993, the gap between Texas and this "synthetic Texas" estimates the effect (Abadie, Diamond and Hainmueller, 2010, and Mixtape, Chapter 11).
+
+**The optimization problem.** Let $Y_{1t}$ be the outcome of Texas and $Y_{jt}$, $j = 2, \dots, J + 1$, the outcomes of the other states (the **donors**), for the years $t$ before 1993. The weights solve
+
+$$
+\min_{w} \sum_{t < 1993} \Big( Y_{1t} - \sum_{j} w_j Y_{jt} \Big)^2 \quad \text{subject to } w_j \ge 0 \text{ for every } j \text{ and } \sum_{j} w_j = 1.
+$$
+
+The objective is a sum of squares, which is convex, and the constraints are linear, so this is a **convex** problem: the solution is the global minimum. `cvxpy` lets us write the problem almost exactly as it reads above.
+
+```python
+# Data: number of Black men in prison by state and year, 1985-2000 (Mixtape, Chapter 11), in thousands.
+tx = texas.load_pandas().data
+prison = tx.pivot(index="year", columns="state", values="bmprison") / 1000
+#print(prison)
+pre = prison.index < 1993
+y_texas = prison["Texas"]
+
+Y_donors = prison.drop(columns="Texas")
+
+w = cp.Variable(Y_donors.shape[1], nonneg=True)
+objective = cp.Minimize(cp.sum_squares(y_texas[pre].to_numpy() - Y_donors[pre].to_numpy() @ w))
+problem = cp.Problem(objective, [cp.sum(w) == 1])
+problem.solve(solver=cp.CLARABEL)
+
+weights = pd.Series(w.value, index=Y_donors.columns)
+print(weights[weights > 0.01].sort_values(ascending=False).round(3))
+print("pre-1993 RMSPE (thousands):", round(np.sqrt(problem.value / pre.sum()), 3))
+
+synthetic = Y_donors.to_numpy() @ w.value
+fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True)
+axes[0].plot(prison.index, y_texas, color="black", label="Texas")
+axes[0].plot(prison.index, Y_donors.mean(axis=1), "--", color="#aa1658", label="average of the other states")
+axes[0].set_title("Without synthetic control")
+axes[0].set_ylabel("Black men in prison (thousands)")
+axes[0].legend()
+axes[1].plot(prison.index, y_texas, color="black", label="Texas")
+axes[1].plot(prison.index, synthetic, "--", color="#2a78d6", label="synthetic Texas")
+axes[1].set_title("With synthetic control")
+axes[1].legend()
+for ax in axes:
+    ax.axvline(1993, color="gray", linestyle=":")
+    ax.set_xlabel("year")
+plt.show()
+```
+
+```
+state
+Florida     0.373
+New York    0.355
+Illinois    0.272
+dtype: float64
+pre-1993 RMSPE (thousands): 0.863
+```
+
+![](images/week9/texas_synthetic.png)
+
+**Reading the code.**
+
+- `prison` is a table with one row per year and one column per state, and `pre` marks the years before 1993. We divide by 1,000 because squares of numbers in the tens of thousands are badly scaled for the solver (as with the probit in Lab 2).
+- `w = cp.Variable(J, nonneg=True)` declares the unknown weights $w_j$ with $w_j \ge 0$.
+- `cp.sum_squares(...)` is the objective $\sum_{t < 1993} \big( Y_{1t} - \sum_j w_j Y_{jt} \big)^2$, and `[cp.sum(w) == 1]` is the constraint $\sum_j w_j = 1$.
+- `problem.solve(solver=cp.CLARABEL)` sends the problem to a solver (Clarabel) and stores the solution in `w.value`.
+- The **RMSPE** (root mean squared prediction error) before 1993 is $\sqrt{\frac{1}{T_0}\sum_{t < 1993} \big( Y_{1t} - \sum_j \hat w_j Y_{jt} \big)^2}$, how far synthetic Texas is from Texas on average before the treatment.
+- `Y_donors.mean(axis=1)` is the simple average of the 50 other states in each year, every state with weight $1/50$.
+
+The left panel is the comparison without synthetic control. Before 1993, Texas already had about four times as many Black men in prison as the average state (from about 15 to 28 thousand, against 4 to 7 thousand), and the gap was growing. So the gap after 1993 mixes this old difference with the effect of the prison expansion, and the simple average cannot isolate the effect of the intervention. The right panel uses the weights chosen by `cvxpy`. A few large states get all the weight. Synthetic Texas follows Texas closely before 1993, so the gap that opens up after 1993 is a much more credible estimate of the effect.
+
+**Question 3.** (a) Texas has pre-1993 outcomes $(2, 4)$ in two years. Donor A has $(1, 3)$ and donor B has $(3, 5)$. Find the weights by hand.
+(b) Now Texas has $(6, 8)$, larger than every donor in both years. Can any weights with $w_j \ge 0$ and $\sum_j w_j = 1$ fit it exactly? What does this say about synthetic control when the treated unit is extreme (Texas has more prisoners than most states)?
+
+*Your answer to Question 3:*
+
+## Part 2. Running a simulation on several cores
+
+Our simulations repeat the same experiment many times on new data sets. The repetitions do not depend on each other, so they could run at the same time on different cores of the computer. A task like this is called **embarrassingly parallel**.
+
+**Intuition.** A junior associate in a law firm can do one deposition at a time. Let's assume that the firm has 100 junior associates whose capabilities are exactly the same. Suppose a senior partner in that firm gives them 1000 independent depositions. What is the best way for the junior associates to complete the jobs as fast as they can? Ideally, each associate takes 10 depositions. 
+
+### A reminder: the Monte Carlo standard error in Week 7
+
+In Week 7, Lab 4 we asked how good the local linear estimator of the jump at the cutoff is. One data set cannot answer this, so we used a **Monte Carlo simulation**: we wrote down the true model ourselves, drew many data sets from it, and looked at how the estimates spread out.
+
+The true model was the cubic model of Week 7, Lab 2:
+
+$$
+\begin{align*}
+X_i &\sim \text{Uniform}(-1, 1), \qquad D_i = \mathbf{1}\{X_i \geq 0\}, \qquad \varepsilon_i \sim N(0, 1), \\
+Y_i(0) &= 1 + X_i - 2X_i^2 + 3X_i^3 + \varepsilon_i, \qquad Y_i(1) = Y_i(0) + (2 + X_i + X_i^2),
+\end{align*}
+$$
+
+so the true jump at the cutoff is $\tau = 2$. One repetition $r$ did three things:
+
+1. draw a new data set of $n = 20{,}000$ units from the model,
+2. keep the units with $|X_i| < h$, give each one the kernel weight $K(X_i / h)$, and fit a weighted line on each side of the cutoff (the local linear regression),
+3. record the estimated jump $\hat\tau_r$.
+
+After $R = 500$ repetitions, the **bias** is the average of the estimates minus the truth, and the **standard error** is the standard deviation of the estimates around their average $\bar\tau = \frac{1}{R}\sum_{r=1}^R \hat\tau_r$:
+
+$$
+\widehat{\text{bias}} = \bar\tau - 2, \qquad \widehat{\text{SE}} = \sqrt{\frac{1}{R}\sum_{r=1}^R \big(\hat\tau_r - \bar\tau\big)^2}.
+$$
+
+So the standard error in the Week 7 table did not come from the formula of one regression. We measured it by repeating the whole experiment 500 times. This is the Week 7 loop, shortened to the local linear fits:
+
+```python
+# Data: 500 new data sets from the cubic model (Week 7, Lab 4, shown here as a reminder, not a cell to run).
+for r in range(n_reps_k):
+    data = simulate_cubic(20_000)
+    for name in kernels:
+        for h in bandwidths_k:
+            estimates_k[(name, h)].append(local_fit(data, h, name, 1))
+
+for name in kernels:
+    for h in bandwidths_k:
+        est = np.array(estimates_k[(name, h)])
+        bias = est.mean() - 2
+        se = est.std()
+```
+
+Every pass through the first loop is one repetition, one deposition in the story above. No pass depends on another pass, so the passes can be shared among the cores. Lab 4 runs this loop on several cores.
+
+### Lab 4 — The Week 7 kernel simulation on several cores
+
+In Week 7, Lab 4 we drew 500 new data sets from the cubic model of Week 7, Lab 2 and fit a local linear regression with three kernels and four bandwidths to each one. That cell took about half a minute. Here we run the same experiment with 200 data sets, first one repetition after another (**serial**), then on `N_JOBS` cores (**parallel**).
+
+**Random numbers in parallel.** Each repetition needs its own random numbers, and we want the same numbers every time we rerun the notebook, whether on 1 core or on 8. NumPy's answer is `np.random.SeedSequence(481).spawn(R)`, which creates $R$ "child" seeds that give independent streams of random numbers. Repetition $r$ always uses child $r$, whichever core runs it.
+
+```python
+# Data: 200 new data sets from the cubic model of Week 7, Lab 2, one stream of random numbers for each data set.
+kernels = {
+    "uniform": lambda u: 1.0 * (np.abs(u) <= 1),
+    "Epanechnikov": lambda u: 0.75 * (1 - u**2) * (np.abs(u) <= 1),
+    "triangular": lambda u: (1 - np.abs(u)) * (np.abs(u) <= 1),
+}
+bandwidths_k = [0.25, 0.5, 0.75, 1.0]
+
+
+def simulate_cubic(n, gen):
+    x = gen.uniform(-1, 1, n)
+    d = (x >= 0).astype(int)
+    y0 = 1 + x - 2 * x**2 + 3 * x**3 + gen.normal(0, 1, n)
+    y = y0 + d * (2 + x + x**2)
+    return pd.DataFrame({"x": x, "d": d, "y": y})
+
+
+def local_fit(data, h, kernel, degree):
+    near = data[data["x"].abs() < h].copy()
+    near["w"] = kernels[kernel](near["x"] / h)
+    if degree == 0:
+        formula = "y ~ d"
+    else:
+        formula = "y ~ d + x + d:x"
+    fit = smf.wls(formula, data=near, weights=near["w"]).fit()
+    return fit.params["d"]
+
+
+def one_repetition(seed):
+    data = simulate_cubic(20_000, np.random.default_rng(seed))
+    return [local_fit(data, h, name, 1) for name in kernels for h in bandwidths_k]
+
+
+n_reps = 200
+seeds = np.random.SeedSequence(481).spawn(n_reps)
+
+start = time.perf_counter()
+serial = np.array([one_repetition(s) for s in seeds])
+time_serial = time.perf_counter() - start
+
+start = time.perf_counter()
+parallel = np.array(Parallel(n_jobs=N_JOBS)(delayed(one_repetition)(s) for s in seeds))
+time_parallel = time.perf_counter() - start
+
+print(f"serial: {time_serial:.1f} s   parallel on {N_JOBS} cores: {time_parallel:.1f} s   identical results: {np.array_equal(serial, parallel)}")
+labels = pd.MultiIndex.from_product([list(kernels), bandwidths_k], names=["kernel", "h"])
+print(pd.DataFrame({"bias": serial.mean(axis=0) - 2, "se": serial.std(axis=0)}, index=labels).round(3))
+```
+
+```
+serial: 11.9 s   parallel on 3 cores: 5.1 s   identical results: True
+                    bias     se
+kernel       h                 
+uniform      0.25 -0.025  0.058
+             0.50 -0.187  0.043
+             0.75 -0.598  0.036
+             1.00 -1.366  0.032
+Epanechnikov 0.25 -0.015  0.062
+             0.50 -0.114  0.046
+             0.75 -0.367  0.038
+             1.00 -0.836  0.033
+triangular   0.25 -0.012  0.063
+             0.50 -0.095  0.047
+             0.75 -0.306  0.039
+             1.00 -0.698  0.034
+```
+
+**Reading the code.**
+
+- `kernels`, `simulate_cubic` and `local_fit` are the ones from Week 7, Lab 4, with one change: `simulate_cubic(n, gen)` draws from the generator `gen` that we pass in, instead of the one global `rng`.
+- `one_repetition(seed)` is one repetition: it makes a generator from its own seed, draws one data set, and returns the 12 local linear estimates (3 kernels times 4 bandwidths).
+- `seeds = np.random.SeedSequence(481).spawn(n_reps)` creates 200 child seeds, one per repetition.
+- The serial line runs the repetitions one after another. `time.perf_counter()` reads a clock, so `time_serial` is the time in seconds.
+- `delayed(one_repetition)(s)` does **not** run the function. It packs the function and its argument into a task. `Parallel(n_jobs=N_JOBS)(...)` runs all the tasks on `N_JOBS` cores and returns the results in the original order.
+- `np.array_equal(serial, parallel)` checks that the two runs gave exactly the same 200 × 12 numbers.
+- The table has the bias and the standard error for each kernel and bandwidth, as in Week 7. With 200 data sets instead of 500, the numbers are close to the Week 7 table but not identical.
+
+The parallel run is faster, though not `N_JOBS` times faster, because starting the workers and sending them the tasks takes time. The results are **identical**, because repetition $r$ draws from its own stream `seeds[r]` no matter which core runs it.
+
+## References
+
+- Abadie, A. (2021). Using synthetic controls: Feasibility, data requirements, and methodological aspects. *Journal of Economic Literature*, 59(2), 391–425. <https://doi.org/10.1257/jel.20191450>
+- Abadie, A., Diamond, A., and Hainmueller, J. (2010). Synthetic control methods for comparative case studies: Estimating the effect of California's tobacco control program. *Journal of the American Statistical Association*, 105(490), 493–505.
+- Boyd, S., and Vandenberghe, L. (2004). *Convex Optimization*. Cambridge University Press. <https://web.stanford.edu/~boyd/cvxbook/>
+- Cunningham, S. *Causal Inference: The Mixtape*, online edition *Causal Inference: The Remix*, Chapters 5 (Unconfoundedness) and 11 (Synthetic Control). <https://mixtape.scunning.com/>. Chapter 11: <https://mixtape.scunning.com/11-synthetic_control>
+- CVXPY documentation. <https://www.cvxpy.org/>. Disciplined Convex Programming: <https://cvxpy.readthedocs.io/en/latest/tutorial/dcp/index.html>
+- joblib documentation, Embarrassingly parallel for loops. <https://joblib.readthedocs.io/en/latest/parallel.html>
+- NumPy documentation, Parallel random number generation. <https://numpy.org/doc/stable/reference/random/parallel.html>
+- OSE Scientific Computing (Open Source Economics, University of Bonn). Course page: <https://ose-scientific-computing.readthedocs.io/>. Labs: <https://ose-scientific-computing.readthedocs.io/en/latest/labs/index.html>
+- SciPy documentation, Optimization and root finding (`scipy.optimize`). <https://docs.scipy.org/doc/scipy/reference/optimize.html>
+- SciPy documentation, `scipy.optimize.minimize`. <https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.minimize.html>
+- SciPy documentation, `scipy.optimize.differential_evolution`. <https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.differential_evolution.html>
